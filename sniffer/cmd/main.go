@@ -1,6 +1,6 @@
 package main
 
-import "uni-999/go/gleap/gui"
+import "github.com/uni-999/gleap/sniffer/gui"
 
 func main() {
 	gui.BaseInterface()

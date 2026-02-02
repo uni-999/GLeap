@@ -2,10 +2,13 @@ package gui
 
 import (
 	"encoding/csv"
+	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
-	"uni-999/go/gleap/sniffers_utilits"
+
+	"github.com/uni-999/gleap/sniffer/sniffers_utilits"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
@@ -13,20 +16,56 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 	"github.com/google/gopacket/layers"
+	"github.com/google/gopacket/pcap"
 )
 
-var networkShell string
-var DATA = [][]string{
-	{"Время захвата", "Source IP", "Destination IP", "Порты", "Флаги TCP"},
-}
+var (
+	networkShell string
+	dataMu       sync.RWMutex
+	DATA         = [][]string{
+		{"Время захвата", "Source IP", "Destination IP", "Порты", "Флаги TCP", "Угроза"},
+	}
+)
 
 func BaseInterface() {
 	GLEAP := app.New()
 	mainWindow := GLEAP.NewWindow("GLEAP")
 
-	selectEthernetShell := widget.NewRadioGroup([]string{"en0", "en1", "unut0"}, func(selected string) {
-		networkShell = selected
+	interfaces, err := pcap.FindAllDevs()
+	if err != nil {
+		dialog.ShowError(fmt.Errorf("Ошибка получения списка интерфейсов: %w", err), mainWindow)
+		interfaces = []pcap.Interface{}
+	}
+
+	var interfaceNames []string
+	for _, iface := range interfaces {
+		label := iface.Name
+		if iface.Description != "" {
+			label = fmt.Sprintf("%s (%s)", iface.Name, iface.Description)
+		}
+		interfaceNames = append(interfaceNames, label)
+	}
+
+	selectEthernetShell := widget.NewSelect(interfaceNames, func(selected string) {
+		var ifaceName string
+		if idx := strings.Index(selected, " ("); idx != -1 {
+			ifaceName = selected[:idx]
+		} else {
+			ifaceName = selected
+		}
+		networkShell = ifaceName
 	})
+
+	if len(interfaceNames) > 0 {
+		selectEthernetShell.SetSelected(interfaceNames[0])
+		if idx := strings.Index(interfaceNames[0], " ("); idx != -1 {
+			networkShell = interfaceNames[0][:idx]
+		} else {
+			networkShell = interfaceNames[0]
+		}
+	} else {
+		selectEthernetShell.PlaceHolder = "Интерфейсы не найдены"
+	}
 
 	table := widget.NewTable(
 		func() (int, int) {
@@ -40,7 +79,14 @@ func BaseInterface() {
 		},
 		func(id widget.TableCellID, obj fyne.CanvasObject) {
 			label := obj.(*fyne.Container).Objects[0].(*widget.Label)
-			label.SetText(DATA[id.Row][id.Col])
+
+			dataMu.RLock()
+			if id.Row < len(DATA) && id.Col < len(DATA[id.Row]) {
+				label.SetText(DATA[id.Row][id.Col])
+			} else {
+				label.SetText("")
+			}
+			dataMu.RUnlock()
 		},
 	)
 
@@ -49,6 +95,7 @@ func BaseInterface() {
 	table.SetColumnWidth(2, 130)
 	table.SetColumnWidth(3, 120)
 	table.SetColumnWidth(4, 150)
+	table.SetColumnWidth(5, 130)
 
 	var stopSniffing int32
 	menuBar := container.NewHBox(
@@ -143,6 +190,15 @@ func saveFileDialog(window fyne.Window) {
 		}
 		defer writer.Close()
 
+		var snapshot [][]string
+		dataMu.RLock()
+		snapshot = make([][]string, len(DATA))
+		for i := range DATA {
+			snapshot[i] = make([]string, len(DATA[i]))
+			copy(snapshot[i], DATA[i])
+		}
+		dataMu.RUnlock()
+
 		file, err := os.Create(writer.URI().Path())
 		if err != nil {
 			dialog.ShowError(err, window)
@@ -151,8 +207,7 @@ func saveFileDialog(window fyne.Window) {
 		defer file.Close()
 
 		w := csv.NewWriter(file)
-		err = w.WriteAll(DATA)
-		if err != nil {
+		if err := w.WriteAll(snapshot); err != nil {
 			dialog.ShowError(err, window)
 			return
 		}
@@ -218,14 +273,36 @@ func sniffingProcess(stopSniffing *int32, table *widget.Table) {
 			ip := ipLayer.(*layers.IPv4)
 			tcp := tcpLayer.(*layers.TCP)
 
+			threat := sniffers_utilits.AnalyzePacket(
+				ip.SrcIP.String(),
+				ip.DstIP.String(),
+				tcp.SrcPort.String()+" → "+tcp.DstPort.String(),
+				checkTcpFlags(tcp),
+				packets.Metadata().Timestamp,
+			)
+
+			threatLabel := ""
+			switch threat.Level {
+			case sniffers_utilits.ThreatLow:
+				threatLabel = "⚠️ Низкий"
+			case sniffers_utilits.ThreatMedium:
+				threatLabel = "🚨 Средний"
+			case sniffers_utilits.ThreatHigh:
+				threatLabel = "🔥 ВЫСОКИЙ"
+			}
+
 			newRow := []string{
 				packets.Metadata().Timestamp.Format("15:04:05"),
 				ip.SrcIP.String(),
 				ip.DstIP.String(),
 				tcp.SrcPort.String() + " → " + tcp.DstPort.String(),
 				checkTcpFlags(tcp),
+				threatLabel + " " + threat.Reason,
 			}
+
+			dataMu.Lock()
 			DATA = append(DATA, newRow)
+			dataMu.Unlock()
 			table.Refresh()
 		}
 	}()
