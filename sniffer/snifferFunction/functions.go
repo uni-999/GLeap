@@ -1,4 +1,4 @@
-package sniffers_utilits
+package snifferFunction
 
 import (
 	"log"
