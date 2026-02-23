@@ -3,13 +3,16 @@ package gui
 import (
 	"encoding/csv"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
+	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/uni-999/gleap/sniffer/snifferFunction"
 )
@@ -126,7 +129,10 @@ func openFileDialog(window fyne.Window, table *widget.Table) {
 		}
 	}, window)
 }
+
 func sniffingProcess(stopSniffing *int32, table *widget.Table) {
+	snifferFunction.InitWhitelist()
+
 	if networkShell == "" {
 		fyne.CurrentApp().SendNotification(&fyne.Notification{
 			Title:   "Ошибка",
@@ -134,20 +140,39 @@ func sniffingProcess(stopSniffing *int32, table *widget.Table) {
 		})
 		return
 	}
-
 	atomic.StoreInt32(stopSniffing, 0)
+
 	go func() {
 		handle := snifferFunction.GetWebInterface(networkShell)
+		if handle == nil {
+			fmt.Println("ERROR: Не удалось открыть интерфейс", networkShell)
+			return
+		}
 		defer handle.Close()
-		packetSource := snifferFunction.CreateNewPackets(handle)
 
-		for packets := range packetSource.Packets() {
+		if err := handle.SetBPFFilter("ip or arp"); err != nil {
+			fmt.Println("WARN: Не удалось установить BPF фильтр:", err)
+		}
+
+		packetSource := snifferFunction.CreateNewPackets(handle)
+		const MAX_ROWS = 1000
+
+		for packet := range packetSource.Packets() {
 			if atomic.LoadInt32(stopSniffing) == 1 {
 				break
 			}
 
-			ipLayer := packets.Layer(layers.LayerTypeIPv4)
-			tcpLayer := packets.Layer(layers.LayerTypeTCP)
+			if packet.Layer(layers.LayerTypeARP) != nil {
+				arpThreat := snifferFunction.DetectARPSpoof(packet)
+				if arpThreat.Level != snifferFunction.ThreatNone {
+					addARPRowToTable(packet, arpThreat, table, MAX_ROWS)
+				}
+				continue
+			}
+
+			// Обработка IPv4/TCP
+			ipLayer := packet.Layer(layers.LayerTypeIPv4)
+			tcpLayer := packet.Layer(layers.LayerTypeTCP)
 
 			if ipLayer == nil || tcpLayer == nil {
 				continue
@@ -161,35 +186,30 @@ func sniffingProcess(stopSniffing *int32, table *widget.Table) {
 				ip.DstIP.String(),
 				tcp.SrcPort.String()+" → "+tcp.DstPort.String(),
 				checkTcpFlags(tcp),
-				packets.Metadata().Timestamp,
+				packet.Metadata().Timestamp,
 			)
 
-			threatLabel := ""
-			switch threat.Level {
-			case snifferFunction.ThreatLow:
-				threatLabel = "⚠️ Низкий"
-			case snifferFunction.ThreatMedium:
-				threatLabel = "🚨 Средний"
-			case snifferFunction.ThreatHigh:
-				threatLabel = "🔥 ВЫСОКИЙ"
-			}
-
+			threatLabel := getThreatLabel(threat)
 			newRow := []string{
-				packets.Metadata().Timestamp.Format("15:04:05"),
+				packet.Metadata().Timestamp.Format("15:04:05"),
 				ip.SrcIP.String(),
 				ip.DstIP.String(),
 				tcp.SrcPort.String() + " → " + tcp.DstPort.String(),
 				checkTcpFlags(tcp),
-				threatLabel + " " + threat.Reason,
+				threatLabel,
 			}
 
 			dataMu.Lock()
 			DATA = append(DATA, newRow)
+			if len(DATA) > MAX_ROWS {
+				DATA = append([][]string{DATA[0]}, DATA[len(DATA)-MAX_ROWS+1:]...)
+			}
 			dataMu.Unlock()
 			table.Refresh()
 		}
 	}()
 }
+
 func clearTable(table *widget.Table) {
 	var rowCount int
 	dataMu.RLock()
@@ -206,4 +226,72 @@ func clearTable(table *widget.Table) {
 		fmt.Sprintf("Удалено %d записей", rowCount),
 		fyne.CurrentApp().Driver().AllWindows()[0],
 	)
+}
+
+func addRowToTable(packets interface{}, threat snifferFunction.ThreatAnalysis, table *widget.Table, maxRows int) {
+	timestamp := time.Now().Format("15:04:05")
+	srcIP := ""
+	dstIP := ""
+	ports := ""
+	flags := ""
+
+	newRow := []string{
+		timestamp,
+		srcIP,
+		dstIP,
+		ports,
+		flags,
+		getThreatLabel(threat),
+	}
+
+	dataMu.Lock()
+	DATA = append(DATA, newRow)
+	if len(DATA) > maxRows {
+		DATA = append([][]string{DATA[0]}, DATA[len(DATA)-maxRows+1:]...)
+	}
+	dataMu.Unlock()
+	table.Refresh()
+}
+
+func addARPRowToTable(packet gopacket.Packet, threat snifferFunction.ThreatAnalysis, table *widget.Table, maxRows int) {
+	arpLayer := packet.Layer(layers.LayerTypeARP)
+	if arpLayer == nil {
+		return
+	}
+	arp := arpLayer.(*layers.ARP)
+
+	timestamp := packet.Metadata().Timestamp.Format("15:04:05")
+	srcIP := net.IP(arp.SourceProtAddress).String()
+	dstIP := net.IP(arp.DstProtAddress).String()
+	srcMAC := net.HardwareAddr(arp.SourceHwAddress).String()
+
+	newRow := []string{
+		timestamp,
+		srcIP + " (" + srcMAC + ")",
+		dstIP,
+		"ARP",
+		fmt.Sprintf("Op:%d", arp.Operation),
+		getThreatLabel(threat),
+	}
+
+	dataMu.Lock()
+	DATA = append(DATA, newRow)
+	if len(DATA) > maxRows {
+		DATA = append([][]string{DATA[0]}, DATA[len(DATA)-maxRows+1:]...)
+	}
+	dataMu.Unlock()
+	table.Refresh()
+}
+
+func getThreatLabel(threat snifferFunction.ThreatAnalysis) string {
+	threatLabel := ""
+	switch threat.Level {
+	case snifferFunction.ThreatLow:
+		threatLabel = "⚠️ Низкий"
+	case snifferFunction.ThreatMedium:
+		threatLabel = "🚨 Средний"
+	case snifferFunction.ThreatHigh:
+		threatLabel = "🔥 ВЫСОКИЙ"
+	}
+	return threatLabel + " " + threat.Reason
 }
